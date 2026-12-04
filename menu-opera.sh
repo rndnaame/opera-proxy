@@ -44,7 +44,9 @@
 #   1.3.44 — test_socks_after_sni: ожидание registration (retry), без ложных FAIL
 #   1.3.45 — FAKE_SNI: в таблице «не в OPTIONS» при OBFUSCATE=no; предупреждение
 #   1.3.46 — sw.ext.io: HTTP+Packages.gz, устойчивость к недоступности зеркала
-MENU_VERSION="1.3.46"
+#   1.3.47 — [r] probe Opera через выбранный туннель перед apply маршрутов;
+#            только рабочие iface; partial success — выбор
+MENU_VERSION="1.3.47"
 
 # URL для самообновления (пункт 99)
 SCRIPT_URL="${SCRIPT_URL:-https://raw.githubusercontent.com/rndnaame/opera-proxy/main/menu-opera.sh}"
@@ -1902,6 +1904,44 @@ opera_iface_up() {
   return 1
 }
 
+
+# Проба: Opera API/endpoint доступны через linux-iface (до apply маршрутов)
+# 0 = OK (TCP/TLS жив), 1 = FAIL
+opera_probe_via_iface() {
+  _ifc="$1"
+  [ -n "$_ifc" ] || return 1
+  command -v curl >/dev/null 2>&1 || return 1
+
+  # 1) api2.sec-tunnel.com — registration (главная цель маршрутов)
+  if curl --interface "$_ifc" -s -o /dev/null -m 8 --connect-timeout 5 \
+       https://api2.sec-tunnel.com/ >/dev/null 2>&1; then
+    return 0
+  fi
+  # HTTP-код тоже считаем успехом (TLS+маршрут жив, даже при 4xx)
+  _code=$(curl --interface "$_ifc" -s -o /dev/null -w "%{http_code}" \
+    -m 8 --connect-timeout 5 https://api2.sec-tunnel.com/ 2>/dev/null || echo "000")
+  case "$_code" in
+    2*|3*|4*) return 0 ;;
+  esac
+
+  # 2) fallback: известные endpoint'ы 77.111.*:443 без DNS
+  for _ep in 77.111.244.52 77.111.244.12 77.111.244.22 77.111.247.19 77.111.247.143; do
+    if curl --interface "$_ifc" -s -o /dev/null -m 5 --connect-timeout 3 \
+         --connect-to "x.sec-tunnel.com:443:${_ep}:443" \
+         https://x.sec-tunnel.com/ >/dev/null 2>&1; then
+      return 0
+    fi
+    _code=$(curl --interface "$_ifc" -s -o /dev/null -w "%{http_code}" \
+      -m 5 --connect-timeout 3 \
+      --connect-to "x.sec-tunnel.com:443:${_ep}:443" \
+      https://x.sec-tunnel.com/ 2>/dev/null || echo "000")
+    case "$_code" in
+      2*|3*|4*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
 opera_iface_label() {
   _linux="$1"
   _ndms=$(opera_ndms_iface "$_linux")
@@ -2155,14 +2195,48 @@ routes_menu() {
         echo "   Отменено."
         return 0
       fi
-      _down=""
+      # 1.3.47: сначала UP, затем probe Opera через --interface
+      _ok_list=""
+      _fail_list=""
+      echo "→ Проверка доступности Opera через выбранные туннели ..."
       for _v in $PICK_ROUTE_IFACE; do
-        opera_iface_up "$_v" || _down="$_down $_v"
+        printf "   %s ... " "$_v"
+        if ! opera_iface_up "$_v"; then
+          printf '%bDOWN%b\n' "$red" "$reset"
+          _fail_list="$_fail_list $_v"
+          continue
+        fi
+        if opera_probe_via_iface "$_v"; then
+          printf '%bOK%b\n' "$green" "$reset"
+          _ok_list="$_ok_list $_v"
+        else
+          printf '%bFAIL%b (Opera недоступна через этот iface)\n' "$red" "$reset"
+          _fail_list="$_fail_list $_v"
+        fi
       done
-      if [ -n "$_down" ]; then
-        printf '%b⚠ не UP:%s — registration может таймаутиться%b\n' "$yellow" "$_down" "$reset"
-        yes_no "Всё равно применить? [y/N]: " "n"
-        [ "$YESNO" = "1" ] || return 0
+      _ok_list=$(echo $_ok_list)
+      _fail_list=$(echo $_fail_list)
+
+      if [ -z "$_ok_list" ]; then
+        printf '%b✗ Ни один туннель не даёт доступ к Opera.%b\n' "$red" "$reset"
+        echo "   Маршруты не добавлены. Выберите другой iface, включите global,"
+        echo "   или используйте API_PROXY / Fix (п.3)."
+        return 0
+      fi
+
+      if [ -n "$_fail_list" ]; then
+        printf '%bЧасть туннелей не прошла:%s%b\n' "$yellow" "$_fail_list" "$reset"
+        echo "  [1] Применить только рабочие: $_ok_list"
+        echo "  [2] Применить все выбранные (игнорируя FAIL)"
+        echo "  [0] Отмена"
+        ask "Ваш выбор [1]: " "1"
+        case "$REPLY" in
+          2) ;; # оставляем исходный PICK_ROUTE_IFACE
+          0) echo "   Отменено."; return 0 ;;
+          *) PICK_ROUTE_IFACE="$_ok_list" ;;
+        esac
+      else
+        PICK_ROUTE_IFACE="$_ok_list"
       fi
       apply_opera_routes "$PICK_ROUTE_IFACE"
       _ap=$(conf_get_api_proxy 2>/dev/null)
