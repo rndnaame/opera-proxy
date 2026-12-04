@@ -196,7 +196,7 @@ ROUTE_NETS="77.111.247.0/24 77.111.244.0/24"
 
 | Версия | Изменения |
 |--------|-----------|
-| **1.3.47** | [r] перед apply: probe Opera через `--interface` (api2/77.111.*); только рабочие туннели; partial success — выбор |
+| **1.3.47** | [r] перед apply: probe Opera через `--interface` (api2/77.111.*); параллельно, timeout 2/3с; только рабочие; partial success — выбор |
 | **1.3.46** | sw.ext.io: HTTP+Packages.gz, устойчивость к таймаутам HTTPS |
 | **1.3.45** | FAKE_SNI: «не в OPTIONS» при OBFUSCATE=no + предупреждение |
 | **1.3.44** | test SOCKS после SNI: retry ~25 с (без ложных FAIL) |

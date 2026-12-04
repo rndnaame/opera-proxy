@@ -45,7 +45,8 @@
 #   1.3.45 — FAKE_SNI: в таблице «не в OPTIONS» при OBFUSCATE=no; предупреждение
 #   1.3.46 — sw.ext.io: HTTP+Packages.gz, устойчивость к недоступности зеркала
 #   1.3.47 — [r] probe Opera через выбранный туннель перед apply маршрутов;
-#            только рабочие iface; partial success — выбор
+#            только рабочие iface; partial success — выбор;
+#            параллельный probe, timeout 2/3с (fail-fast на мёртвых iface)
 MENU_VERSION="1.3.47"
 
 # URL для самообновления (пункт 99)
@@ -1906,6 +1907,7 @@ opera_iface_up() {
 
 
 # Проба: Opera API/endpoint доступны через linux-iface (до apply маршрутов)
+# Короткий timeout: connect 2с / total 3с, один curl на цель, fail-fast.
 # 0 = OK (TCP/TLS жив), 1 = FAIL
 opera_probe_via_iface() {
   _ifc="$1"
@@ -1913,26 +1915,17 @@ opera_probe_via_iface() {
   command -v curl >/dev/null 2>&1 || return 1
 
   # 1) api2.sec-tunnel.com — registration (главная цель маршрутов)
-  if curl --interface "$_ifc" -s -o /dev/null -m 8 --connect-timeout 5 \
-       https://api2.sec-tunnel.com/ >/dev/null 2>&1; then
-    return 0
-  fi
-  # HTTP-код тоже считаем успехом (TLS+маршрут жив, даже при 4xx)
   _code=$(curl --interface "$_ifc" -s -o /dev/null -w "%{http_code}" \
-    -m 8 --connect-timeout 5 https://api2.sec-tunnel.com/ 2>/dev/null || echo "000")
+    -m 3 --connect-timeout 2 --max-redirs 0 \
+    https://api2.sec-tunnel.com/ 2>/dev/null || echo "000")
   case "$_code" in
     2*|3*|4*) return 0 ;;
   esac
 
-  # 2) fallback: известные endpoint'ы 77.111.*:443 без DNS
-  for _ep in 77.111.244.52 77.111.244.12 77.111.244.22 77.111.247.19 77.111.247.143; do
-    if curl --interface "$_ifc" -s -o /dev/null -m 5 --connect-timeout 3 \
-         --connect-to "x.sec-tunnel.com:443:${_ep}:443" \
-         https://x.sec-tunnel.com/ >/dev/null 2>&1; then
-      return 0
-    fi
+  # 2) fallback: 1–2 endpoint'а 77.111.*:443 без DNS (не перебирать весь список)
+  for _ep in 77.111.244.52 77.111.247.19; do
     _code=$(curl --interface "$_ifc" -s -o /dev/null -w "%{http_code}" \
-      -m 5 --connect-timeout 3 \
+      -m 3 --connect-timeout 2 --max-redirs 0 \
       --connect-to "x.sec-tunnel.com:443:${_ep}:443" \
       https://x.sec-tunnel.com/ 2>/dev/null || echo "000")
     case "$_code" in
@@ -2195,25 +2188,44 @@ routes_menu() {
         echo "   Отменено."
         return 0
       fi
-      # 1.3.47: сначала UP, затем probe Opera через --interface
+      # 1.3.47: UP + probe Opera через --interface (параллельно, короткие timeout)
       _ok_list=""
       _fail_list=""
       echo "→ Проверка доступности Opera через выбранные туннели ..."
+      _pdir="/tmp/opera-route-probe.$$"
+      mkdir -p "$_pdir" 2>/dev/null || true
+      # параллельный probe — на недоступном iface не блокируем остальные
       for _v in $PICK_ROUTE_IFACE; do
-        printf "   %s ... " "$_v"
-        if ! opera_iface_up "$_v"; then
-          printf '%bDOWN%b\n' "$red" "$reset"
-          _fail_list="$_fail_list $_v"
-          continue
-        fi
-        if opera_probe_via_iface "$_v"; then
-          printf '%bOK%b\n' "$green" "$reset"
-          _ok_list="$_ok_list $_v"
-        else
-          printf '%bFAIL%b (Opera недоступна через этот iface)\n' "$red" "$reset"
-          _fail_list="$_fail_list $_v"
-        fi
+        (
+          if ! opera_iface_up "$_v"; then
+            echo DOWN > "$_pdir/$_v"
+          elif opera_probe_via_iface "$_v"; then
+            echo OK > "$_pdir/$_v"
+          else
+            echo FAIL > "$_pdir/$_v"
+          fi
+        ) &
       done
+      wait
+      # вывод в исходном порядке выбора
+      for _v in $PICK_ROUTE_IFACE; do
+        _st=$(cat "$_pdir/$_v" 2>/dev/null || echo FAIL)
+        case "$_st" in
+          OK)
+            printf "   %s ... %bOK%b\n" "$_v" "$green" "$reset"
+            _ok_list="$_ok_list $_v"
+            ;;
+          DOWN)
+            printf "   %s ... %bDOWN%b\n" "$_v" "$red" "$reset"
+            _fail_list="$_fail_list $_v"
+            ;;
+          *)
+            printf "   %s ... %bFAIL%b (Opera недоступна через этот iface)\n" "$_v" "$red" "$reset"
+            _fail_list="$_fail_list $_v"
+            ;;
+        esac
+      done
+      rm -rf "$_pdir" 2>/dev/null || true
       _ok_list=$(echo $_ok_list)
       _fail_list=$(echo $_fail_list)
 
