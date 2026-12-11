@@ -44,9 +44,8 @@
 #   1.3.44 — test_socks_after_sni: ожидание registration (retry), без ложных FAIL
 #   1.3.45 — FAKE_SNI: в таблице «не в OPTIONS» при OBFUSCATE=no; предупреждение
 #   1.3.46 — sw.ext.io: HTTP+Packages.gz, устойчивость к недоступности зеркала
-#   1.3.47 — [r] probe Opera через выбранный туннель перед apply маршрутов;
-#            только рабочие iface; partial success — выбор
-MENU_VERSION="1.3.47"
+#   1.3.48 — Fix: при TG fail на t2s (SOCKS OK) — bounce Proxy + rebind socks5
+MENU_VERSION="1.3.48"
 
 # URL для самообновления (пункт 99)
 SCRIPT_URL="${SCRIPT_URL:-https://raw.githubusercontent.com/rndnaame/opera-proxy/main/menu-opera.sh}"
@@ -962,14 +961,24 @@ resolve_local_socks() {
 
 # LAST_IP выставляется при успехе check_ip*
 check_ip_t2s() {
-  LAST_IP=$(curl --interface "$T2S" -m 10 --connect-timeout 6 -s http://api.ipify.org 2>/dev/null)
-  is_ipv4 "$LAST_IP"
+  # -4: на t2s иногда отдаёт IPv6, а дальше RST
+  LAST_IP=$(curl -4 --interface "$T2S" -m 10 --connect-timeout 6 -s http://api.ipify.org 2>/dev/null)
+  is_ipv4 "$LAST_IP" || {
+    LAST_IP=$(curl --interface "$T2S" -m 10 --connect-timeout 6 -s http://api.ipify.org 2>/dev/null)
+    is_ipv4 "$LAST_IP"
+  }
 }
 
 check_tg_t2s() {
-  _c=$(curl --interface "$T2S" -s -o /dev/null -w "%{http_code}" -m 12 --connect-timeout 7 \
-    -L https://web.telegram.org 2>/dev/null)
-  http_ok "$_c"
+  # несколько хостов: web.telegram.org часто RST на Proxy/t2s при живом SOCKS
+  for _u in "https://web.telegram.org" "https://telegram.org" "https://core.telegram.org"; do
+    _c=$(curl -4 --interface "$T2S" -s -o /dev/null -w "%{http_code}" -m 12 --connect-timeout 7 \
+      -L "$_u" 2>/dev/null)
+    if http_ok "$_c"; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 check_ip_socks() {
@@ -978,9 +987,45 @@ check_ip_socks() {
 }
 
 check_tg_socks() {
-  _c=$(curl --socks5-hostname "$LOCAL_SOCKS" -s -o /dev/null -w "%{http_code}" -m 12 --connect-timeout 7 \
-    -L https://web.telegram.org 2>/dev/null)
-  http_ok "$_c"
+  for _u in "https://web.telegram.org" "https://telegram.org"; do
+    _c=$(curl --socks5-hostname "$LOCAL_SOCKS" -s -o /dev/null -w "%{http_code}" -m 12 --connect-timeout 7 \
+      -L "$_u" 2>/dev/null)
+    if http_ok "$_c"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Починить только путь Keenetic Proxy→t2s (opera-proxy НЕ трогаем)
+heal_t2s_path() {
+  _bp="18080"
+  if [ -f "$CONF" ]; then
+    _bp=$(sed -n 's/^[[:space:]]*BIND_PORT="\{0,1\}\([0-9]\{1,5\}\)"\{0,1\}.*/\1/p' "$CONF" | head -1)
+    [ -z "$_bp" ] && _bp="18080"
+  fi
+  log notice "лечение $IFACE/$T2S (SOCKS жив, Telegram через t2s нет)"
+  log notice "  → down $IFACE (opera-proxy не останавливаем)"
+  ndmc -c "interface $IFACE down" 2>/dev/null || true
+  sleep 2
+  log notice "  → rebind socks5 → 127.0.0.1:$_bp, socks5-udp off"
+  ndmc -c "interface $IFACE proxy protocol socks5" 2>/dev/null || true
+  ndmc -c "no interface $IFACE proxy socks5-udp" 2>/dev/null || true
+  ndmc -c "interface $IFACE proxy upstream 127.0.0.1 $_bp" 2>/dev/null || true
+  ndmc -c "interface $IFACE up" 2>/dev/null || true
+  ndmc -c "system configuration save" 2>/dev/null || true
+  sleep 4
+  if check_ip_t2s; then
+    log notice "  IP через $T2S: $LAST_IP"
+  else
+    log notice "  IP через $T2S: нет"
+  fi
+  if check_tg_t2s; then
+    log warn "лечение $T2S: Telegram OK"
+    return 0
+  fi
+  log notice "лечение $T2S: Telegram всё ещё нет (ограничение Proxy/Keenetic?)"
+  return 1
 }
 
 # ─── состояние процесса ────────────────────────────────
@@ -1338,7 +1383,13 @@ if [ "$_t2s_ip" = "1" ]; then
   log notice "проверка $IFACE/$T2S: IP $_t2s_ip_val, Telegram нет"
   if check_tg_socks; then
     log notice "Telegram через SOCKS $LOCAL_SOCKS: OK (сбой только на t2s)"
-    log warn "туннель в порядке (IP через $T2S есть)"
+    # opera-proxy здоров — пробуем bounce/rebind Proxy-интерфейса
+    if heal_t2s_path; then
+      show_running
+      exit 0
+    fi
+    log warn "туннель частично: IP через $T2S есть, TG только через SOCKS (api-proxy не трогаем)"
+    log notice "подсказка: приложения через Proxy0 могут не открывать Telegram; SOCKS $LOCAL_SOCKS доступен"
   else
     log notice "Telegram через SOCKS $LOCAL_SOCKS: нет"
     log warn "туннель частично: IP через $T2S есть, Telegram недоступен (не чиним api-proxy)"
@@ -1904,44 +1955,6 @@ opera_iface_up() {
   return 1
 }
 
-
-# Проба: Opera API/endpoint доступны через linux-iface (до apply маршрутов)
-# 0 = OK (TCP/TLS жив), 1 = FAIL
-opera_probe_via_iface() {
-  _ifc="$1"
-  [ -n "$_ifc" ] || return 1
-  command -v curl >/dev/null 2>&1 || return 1
-
-  # 1) api2.sec-tunnel.com — registration (главная цель маршрутов)
-  if curl --interface "$_ifc" -s -o /dev/null -m 8 --connect-timeout 5 \
-       https://api2.sec-tunnel.com/ >/dev/null 2>&1; then
-    return 0
-  fi
-  # HTTP-код тоже считаем успехом (TLS+маршрут жив, даже при 4xx)
-  _code=$(curl --interface "$_ifc" -s -o /dev/null -w "%{http_code}" \
-    -m 8 --connect-timeout 5 https://api2.sec-tunnel.com/ 2>/dev/null || echo "000")
-  case "$_code" in
-    2*|3*|4*) return 0 ;;
-  esac
-
-  # 2) fallback: известные endpoint'ы 77.111.*:443 без DNS
-  for _ep in 77.111.244.52 77.111.244.12 77.111.244.22 77.111.247.19 77.111.247.143; do
-    if curl --interface "$_ifc" -s -o /dev/null -m 5 --connect-timeout 3 \
-         --connect-to "x.sec-tunnel.com:443:${_ep}:443" \
-         https://x.sec-tunnel.com/ >/dev/null 2>&1; then
-      return 0
-    fi
-    _code=$(curl --interface "$_ifc" -s -o /dev/null -w "%{http_code}" \
-      -m 5 --connect-timeout 3 \
-      --connect-to "x.sec-tunnel.com:443:${_ep}:443" \
-      https://x.sec-tunnel.com/ 2>/dev/null || echo "000")
-    case "$_code" in
-      2*|3*|4*) return 0 ;;
-    esac
-  done
-  return 1
-}
-
 opera_iface_label() {
   _linux="$1"
   _ndms=$(opera_ndms_iface "$_linux")
@@ -2195,48 +2208,14 @@ routes_menu() {
         echo "   Отменено."
         return 0
       fi
-      # 1.3.47: сначала UP, затем probe Opera через --interface
-      _ok_list=""
-      _fail_list=""
-      echo "→ Проверка доступности Opera через выбранные туннели ..."
+      _down=""
       for _v in $PICK_ROUTE_IFACE; do
-        printf "   %s ... " "$_v"
-        if ! opera_iface_up "$_v"; then
-          printf '%bDOWN%b\n' "$red" "$reset"
-          _fail_list="$_fail_list $_v"
-          continue
-        fi
-        if opera_probe_via_iface "$_v"; then
-          printf '%bOK%b\n' "$green" "$reset"
-          _ok_list="$_ok_list $_v"
-        else
-          printf '%bFAIL%b (Opera недоступна через этот iface)\n' "$red" "$reset"
-          _fail_list="$_fail_list $_v"
-        fi
+        opera_iface_up "$_v" || _down="$_down $_v"
       done
-      _ok_list=$(echo $_ok_list)
-      _fail_list=$(echo $_fail_list)
-
-      if [ -z "$_ok_list" ]; then
-        printf '%b✗ Ни один туннель не даёт доступ к Opera.%b\n' "$red" "$reset"
-        echo "   Маршруты не добавлены. Выберите другой iface, включите global,"
-        echo "   или используйте API_PROXY / Fix (п.3)."
-        return 0
-      fi
-
-      if [ -n "$_fail_list" ]; then
-        printf '%bЧасть туннелей не прошла:%s%b\n' "$yellow" "$_fail_list" "$reset"
-        echo "  [1] Применить только рабочие: $_ok_list"
-        echo "  [2] Применить все выбранные (игнорируя FAIL)"
-        echo "  [0] Отмена"
-        ask "Ваш выбор [1]: " "1"
-        case "$REPLY" in
-          2) ;; # оставляем исходный PICK_ROUTE_IFACE
-          0) echo "   Отменено."; return 0 ;;
-          *) PICK_ROUTE_IFACE="$_ok_list" ;;
-        esac
-      else
-        PICK_ROUTE_IFACE="$_ok_list"
+      if [ -n "$_down" ]; then
+        printf '%b⚠ не UP:%s — registration может таймаутиться%b\n' "$yellow" "$_down" "$reset"
+        yes_no "Всё равно применить? [y/N]: " "n"
+        [ "$YESNO" = "1" ] || return 0
       fi
       apply_opera_routes "$PICK_ROUTE_IFACE"
       _ap=$(conf_get_api_proxy 2>/dev/null)

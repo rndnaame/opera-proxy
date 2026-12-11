@@ -7,7 +7,7 @@
 `menu-opera.sh` — интерактивный shell-скрипт для установки, настройки и диагностики
 [opera-proxy](https://github.com/Alexey71/opera-proxy) на роутерах Keenetic с Entware.
 
-![Version](https://img.shields.io/badge/меню-1.3.47-green?style=for-the-badge)
+![Version](https://img.shields.io/badge/меню-1.3.48-green?style=for-the-badge)
 ![Platform](https://img.shields.io/badge/платформа-Keenetic%20%2F%20Entware-blue?style=for-the-badge)
 ![Shell](https://img.shields.io/badge/sh-posix%20(sh%2C%20ash%2C%20bash)-informational?style=for-the-badge&logo=gnubash&logoColor=white)
 ![License](https://img.shields.io/badge/статус-поддержка%20активна-brightgreen?style=for-the-badge)
@@ -197,6 +197,7 @@ ROUTE_NETS="77.111.247.0/24 77.111.244.0/24"
 | Версия | Изменения |
 |--------|-----------|
 | **1.3.47** | [r] перед apply: probe Opera через `--interface` (api2/77.111.*); только рабочие туннели; partial success — выбор |
+| **1.3.48** | Fix: bounce Proxy/t2s при TG fail (SOCKS OK), multi-host TG check |
 | **1.3.46** | sw.ext.io: HTTP+Packages.gz, устойчивость к таймаутам HTTPS |
 | **1.3.45** | FAKE_SNI: «не в OPTIONS» при OBFUSCATE=no + предупреждение |
 | **1.3.44** | test SOCKS после SNI: retry ~25 с (без ложных FAIL) |
